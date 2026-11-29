@@ -1,6 +1,10 @@
 name: Plugin version
 
 on:
+  # PRでの確認は、実行した時点のmainとの比較で、あとからmainが進んでも再実行されない。
+  # 同じversionに上げたPRを続けてマージしたときと、mainへ直接pushしたときの上げ忘れを、pushで検出する。
+  push:
+    branches: [main]
   pull_request:
     branches: [main]
 
@@ -16,10 +20,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
+          # PRではマージコミットとその親、pushではpush前のコミットまでの履歴が要る。
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
           persist-credentials: false
       # Claude Codeはversionが同じだと `plugin update` で更新しないため、配布対象の変更時は上げる。
       - name: Require version bump for skills and hooks
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
         run: |
           version() { git show "$1:$2" | jq -r .version; }
           new=$(version HEAD .claude-plugin/plugin.json)
@@ -27,8 +35,18 @@ jobs:
             echo "::error file=.codex-plugin/plugin.json::両manifestのversionをそろえてください"
             exit 1
           fi
-          git diff --quiet HEAD^1 HEAD -- skills hooks && exit 0
-          old=$(version HEAD^1 .claude-plugin/plugin.json)
+          # PRではマージ先（マージコミットの第1親）、pushではpush前のmainと比べる。
+          base=HEAD^1
+          if [ "$EVENT_NAME" = push ]; then
+            base=$PUSH_BEFORE
+            # 強制pushなどで、push前のコミットが履歴にないことがある。
+            if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+              echo "::error::push前のコミット $base を取得できず、versionを確認できません。skills・hooksを変えた場合は、両manifestのversionが上がっているか確認してください"
+              exit 1
+            fi
+          fi
+          git diff --quiet "$base" HEAD -- skills hooks && exit 0
+          old=$(version "$base" .claude-plugin/plugin.json)
           # -Cu: old < new の順に厳密に並んでいるか確認する。
           if ! printf '%s\n' "$old" "$new" | sort -CuV; then
             echo "::error file=.claude-plugin/plugin.json::配布対象のファイルを変更したため、両manifestのversionを $old より上げてください"
