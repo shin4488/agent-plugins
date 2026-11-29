@@ -31,8 +31,7 @@ class HookTestCase(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         # フックはリンクを解決したパスを渡すため、期待値もそろえる（macOSの /var は /private/var へのリンク）。
         self.tmp = Path(os.path.realpath(tmp.name))
-        self.repo = self.tmp / "repo"
-        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        self.repo = self.make_repository("repo")
         self.log_dir = self.tmp / "log"
         self.log_dir.mkdir()
         self.bin = self.tmp / "bin"
@@ -41,6 +40,24 @@ class HookTestCase(unittest.TestCase):
             path = shutil.which(name)
             self.assertIsNotNone(path, f"{name} が見つかりません")
             (self.bin / name).symlink_to(path)
+
+    def git(self, directory, *args):
+        """一時ディレクトリの中でgitを実行する。環境変数を引き継がず、ほかのリポジトリと利用者のGit設定を使わない。"""
+        subprocess.run(
+            ["git", "-C", str(directory), "-c", "user.name=test", "-c", "user.email=test@example.com", *args],
+            check=True,
+            env={
+                "PATH": os.environ["PATH"],
+                "HOME": str(self.tmp),
+                "GIT_CEILING_DIRECTORIES": str(self.tmp),
+                "GIT_CONFIG_NOSYSTEM": "1",
+            },
+        )
+
+    def make_repository(self, name):
+        repository = self.tmp / name
+        self.git(self.tmp, "init", "-q", str(repository))
+        return repository
 
     def make_file(self, relative, base=None):
         path = (base or self.repo) / relative
@@ -64,11 +81,11 @@ class HookTestCase(unittest.TestCase):
         )
         path.chmod(0o755)
 
-    def add_repository_hook(self, status=0):
-        hook = self.repo / ".claude" / "hooks" / "post-edit.sh"
-        stdin = shlex.quote(str(self.log_dir / "repository-hook.stdin"))
+    def add_repository_hook(self, status=0, repository=None, name="repository-hook"):
+        hook = (repository or self.repo) / ".claude" / "hooks" / "post-edit.sh"
+        stdin = shlex.quote(str(self.log_dir / f"{name}.stdin"))
         # shebangに関係なくbashで、実行権限がなくても実行されることを、あわせて確かめる。
-        self.write_command(hook, "repository-hook", status, header=f"#!/usr/bin/env python3\ncat > {stdin}")
+        self.write_command(hook, name, status, header=f"#!/usr/bin/env python3\ncat > {stdin}")
         hook.chmod(0o644)
 
     def calls(self, name):
@@ -87,7 +104,7 @@ class HookTestCase(unittest.TestCase):
             input=json.dumps(event),
             capture_output=True,
             encoding="utf-8",
-            # 対象のリポジトリは、フックを起動した場所ではなく編集イベントのcwdから決まる。
+            # フックを起動した場所は、対象のリポジトリにも相対パスの基準にもならない。
             cwd=self.tmp,
             # 一時ディレクトリの上位にあるGitリポジトリを見つけないようにする。
             env={"PATH": str(self.bin), "HOME": str(self.tmp), "GIT_CEILING_DIRECTORIES": str(self.tmp)},
@@ -142,13 +159,17 @@ class TargetFilesTest(HookTestCase):
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
         self.assertEqual(self.calls("repository-hook"), [])
 
-    def test_files_outside_repository_are_excluded(self):
+    def test_files_outside_any_repository_are_excluded(self):
         inside = self.make_file("inside.txt")
-        outside = self.make_file("outside.txt", base=self.tmp)
+        outside = self.make_file("outside.txt", base=self.tmp / "not-a-repository")
         (self.repo / "link-to-outside.txt").symlink_to(outside)
         result = self.run_hook(
             "apply_patch",
-            {"command": patch(*update("../outside.txt"), *update("link-to-outside.txt"), *update("inside.txt"))},
+            {
+                "command": patch(
+                    *update("../not-a-repository/outside.txt"), *update("link-to-outside.txt"), *update("inside.txt")
+                )
+            },
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls("repository-hook"), [[str(self.repo), inside]])
@@ -166,13 +187,136 @@ class TargetFilesTest(HookTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls("repository-hook"), [[str(self.repo), target]])
 
-    def test_edit_outside_git_repository_runs_nothing(self):
+
+class TargetRepositoryTest(HookTestCase):
+    """対象のリポジトリは、作業ディレクトリ（編集イベントのcwd）ではなく、編集したファイルが属するリポジトリになる。"""
+
+    def setUp(self):
+        super().setUp()
+        self.add_repository_hook()
+        self.other = self.make_repository("other")
+        self.add_repository_hook(repository=self.other, name="other-hook")
+
+    def test_file_in_repository_of_working_directory_runs_its_hook(self):
+        target = self.make_file("src/app.txt")
+        result = self.run_hook("Write", {"file_path": target}, cwd=self.repo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls("repository-hook"), [[str(self.repo), target]])
+        self.assertEqual(self.calls("other-hook"), [])
+
+    def test_working_directory_outside_git_repository_runs_hook_of_repository_under_it(self):
+        target = self.make_file("src/app.txt", base=self.other)
+        edits = (
+            ("Write", {"file_path": target}),
+            # 相対パスの基準は作業ディレクトリ。
+            ("apply_patch", {"command": patch(*update("other/src/app.txt"))}),
+        )
+        for tool_name, tool_input in edits:
+            with self.subTest(tool_name=tool_name):
+                result = self.run_hook(tool_name, tool_input, cwd=self.tmp)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls("other-hook"), [[str(self.other), target]] * 2)
+
+    def test_file_in_another_repository_runs_hook_of_that_repository_only(self):
+        target = self.make_file("src/app.txt", base=self.other)
+        result = self.run_hook("Write", {"file_path": target}, cwd=self.repo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls("other-hook"), [[str(self.other), target]])
+        self.assertEqual(self.calls("repository-hook"), [])
+
+    def test_file_outside_any_git_repository_runs_nothing(self):
         self.write_command(self.bin / "terraform", "terraform")
         work = self.tmp / "not-a-repository"
         target = self.make_file("main.tf", base=work)
-        result = self.run_hook("Write", {"file_path": target}, cwd=work)
-        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        for cwd in (work, self.repo):
+            with self.subTest(cwd=cwd):
+                result = self.run_hook("Write", {"file_path": target}, cwd=cwd)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assertEqual(self.calls("repository-hook"), [])
         self.assertEqual(self.calls("terraform"), [])
+
+    def test_one_edit_across_repositories_runs_each_repository_once_with_its_own_files(self):
+        # repo はリポジトリ固有のpost-edit.shを持ち、plain は持たない（標準処理になる）。
+        self.write_command(self.bin / "terraform", "terraform")
+        plain = self.make_repository("plain")
+        first = self.make_file("a.txt")
+        second = self.make_file("src/b.txt")
+        module = self.make_file("main.tf", base=plain)
+        result = self.run_hook(
+            "apply_patch",
+            {"command": patch(*update("repo/a.txt"), *update("plain/main.tf"), *update("repo/src/b.txt"))},
+            cwd=self.tmp,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        [call] = self.calls("repository-hook")
+        self.assertEqual(call[0], str(self.repo))
+        self.assertCountEqual(call[1:], [first, second])
+        self.assertEqual(self.calls("terraform"), [[str(plain), "fmt", module]])
+        self.assertEqual(self.calls("other-hook"), [])
+
+    def test_one_edit_across_repositories_returns_all_output_and_prefers_exit_code_2(self):
+        self.make_file("a.txt")
+        self.make_file("b.txt", base=self.other)
+        # (repo, other) の終了コードと、フック全体の終了コード。2だけがエージェントに標準エラー出力を渡す。
+        cases = (((2, 1), 2), ((1, 2), 2), ((0, 3), 3), ((3, 0), 3), ((0, 0), 0))
+        for (repo_status, other_status), expected in cases:
+            with self.subTest(repo_status=repo_status, other_status=other_status):
+                self.add_repository_hook(status=repo_status)
+                self.add_repository_hook(status=other_status, repository=self.other, name="other-hook")
+                result = self.run_hook(
+                    "apply_patch", {"command": patch(*update("repo/a.txt"), *update("other/b.txt"))}, cwd=self.tmp
+                )
+                self.assertEqual(result.returncode, expected)
+                self.assertCountEqual(result.stdout.splitlines(), ["repository-hook stdout", "other-hook stdout"])
+                self.assertCountEqual(result.stderr.splitlines(), ["repository-hook stderr", "other-hook stderr"])
+
+    def test_symlink_to_file_in_another_repository_runs_hook_of_repository_holding_the_file(self):
+        target = self.make_file("real.txt", base=self.other)
+        link = self.repo / "link.txt"
+        link.symlink_to(target)
+        result = self.run_hook("Write", {"file_path": str(link)}, cwd=self.repo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls("other-hook"), [[str(self.other), target]])
+        self.assertEqual(self.calls("repository-hook"), [])
+
+    def add_submodule(self):
+        """self.repo にサブモジュールを足し、そのリポジトリ固有のpost-edit.shを置く。"""
+        self.git(self.other, "commit", "-q", "--allow-empty", "-m", "init")
+        submodule = self.repo / "vendor" / "library"
+        # ローカルのパスからのcloneを、既定で禁止するGitでも許可する。
+        allow_local_clone = ("-c", "protocol.file.allow=always")
+        self.git(self.repo, *allow_local_clone, "submodule", "--quiet", "add", str(self.other), "vendor/library")
+        self.add_repository_hook(repository=submodule, name="submodule-hook")
+        return submodule
+
+    def test_file_in_submodule_runs_hook_of_submodule(self):
+        submodule = self.add_submodule()
+        target = self.make_file("src/app.txt", base=submodule)
+        result = self.run_hook("Write", {"file_path": target}, cwd=self.repo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls("submodule-hook"), [[str(submodule), target]])
+        self.assertEqual(self.calls("repository-hook"), [])
+
+    def test_file_in_worktree_runs_hook_of_worktree(self):
+        self.git(self.repo, "commit", "-q", "--allow-empty", "-m", "init")
+        worktree = self.repo / ".claude" / "worktrees" / "feature"
+        self.git(self.repo, "worktree", "add", "-q", str(worktree))
+        self.add_repository_hook(repository=worktree, name="worktree-hook")
+        target = self.make_file("src/app.txt", base=worktree)
+        result = self.run_hook("Write", {"file_path": target}, cwd=self.repo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls("worktree-hook"), [[str(worktree), target]])
+        self.assertEqual(self.calls("repository-hook"), [])
+
+    def test_file_in_git_directory_runs_nothing(self):
+        self.add_submodule()
+        # サブモジュールの .git の実体は、親のリポジトリの .git/modules の下にある。
+        for relative in (".git/hooks/pre-commit", ".git/modules/vendor/library/hooks/pre-commit"):
+            with self.subTest(relative=relative):
+                result = self.run_hook("Write", {"file_path": self.make_file(relative)}, cwd=self.repo)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assertEqual(self.calls("repository-hook"), [])
+        self.assertEqual(self.calls("submodule-hook"), [])
 
 
 class RepositoryHookTest(HookTestCase):
