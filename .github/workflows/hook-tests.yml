@@ -13,11 +13,30 @@ jobs:
   test:
     # 課金を避けるため、公開リポジトリの標準runnerでだけ実行し、非公開化されたら実行しない。
     if: github.event.repository.private == false
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # フックを使う端末はmacOSで、標準のbashは3.2。Linuxのbash 5だけでは、bash 4以降の書き方やGNU専用のオプションを検出できない。
+        os: [ubuntu-24.04, macos-26]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Show tool versions
+        run: |
+          for command in bash jq python3 git realpath; do command -v "$command"; done
+          bash --version | head -n 1
+          jq --version
+          python3 --version
+      # テストはPATHのbashでフックを実行する。runnerのbashが新しい版に替わったら、気づけるように失敗させる。
+      - name: Require the system bash 3.2 on macOS
+        if: runner.os == 'macOS'
+        run: |
+          if [ "$(command -v bash)" != /bin/bash ] || ! bash -c '[ "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}" = 3.2 ]'; then
+            echo "::error::macOS標準のbash 3.2（/bin/bash）でテストを実行できません: $(command -v bash)"
+            exit 1
+          fi
       - name: Run hook tests
         run: python3 -m unittest discover -s tests -v
