@@ -30,7 +30,7 @@ jobs:
           shellcheck --version
           python3 .github/scripts/shellcheck_sarif.py hooks/scripts/post-edit.sh hooks/scripts/format-lint.sh > "$RUNNER_TEMP/shellcheck.sarif"
       - name: Upload code scanning results
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           sarif_file: ${{ runner.temp }}/shellcheck.sarif
           category: shellcheck
