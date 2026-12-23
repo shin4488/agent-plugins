@@ -3,8 +3,16 @@ name: Hook tests
 on:
   push:
     branches: [main]
+    paths:
+      - 'hooks/**'
+      - 'tests/**'
+      - '.github/workflows/hook-tests.yml'
   pull_request:
     branches: [main]
+    paths:
+      - 'hooks/**'
+      - 'tests/**'
+      - '.github/workflows/hook-tests.yml'
 
 permissions:
   contents: read
@@ -17,7 +25,8 @@ jobs:
       fail-fast: false
       matrix:
         # フックを使う端末はmacOSで、標準のbashは3.2。Linuxのbash 5だけでは、bash 4以降の書き方やGNU専用のオプションを検出できない。
-        os: [ubuntu-24.04, macos-26]
+        # macOS arm64の標準runner（macos-26）は容量不足で割り当て待ちになりやすいため、同じmacOS 26のIntel標準runnerを使う。
+        os: [ubuntu-24.04, macos-26-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     steps:
