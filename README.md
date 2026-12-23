@@ -30,7 +30,7 @@ Claude Code と OpenAI Codex で同じ `SKILL.md` とフックのスクリプト
 | `fix-security-alerts` | GitHubの検出結果・解析警告を切り分け、修正PRを作成して解消を確認 |
 | `spec-based-testing` | 仕様と振る舞いに基づくテストケースの設計 |
 | `security-review` | 入力値・権限・通信などのセキュリティ観点でのレビュー・改善 |
-| `clear-writing` | 文書・PR本文・コードコメントを、一般的な用語と図・表でわかりやすく書くための決まり |
+| `clear-writing` | 文書・PR本文・コードコメントなどを、読み手に自然で正確に伝わるように書くための考え方 |
 
 ## 編集後フック（post-edit）
 
