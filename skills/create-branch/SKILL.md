@@ -24,7 +24,7 @@ git switch -c <作業ブランチ> --no-track <remote>/<基点ブランチ>
 
 ## worktreeを使う場合
 
-`git worktree list` で既存の作業場所を確認し、空いている保存先に作る。元のチェックアウトの変更をstash・移動する必要はない。
+`git worktree list` で既存の作業場所を確認し、リポジトリの隣の `<リポジトリ名>-worktrees/<作業名>` に作る。`/tmp` やセッションの作業用フォルダなど、OSが自動で削除する場所には作らない。元のチェックアウトの変更をstash・移動する必要はない。
 
 ```bash
 git worktree add --no-track -b <作業ブランチ> <保存先> <remote>/<基点ブランチ>
